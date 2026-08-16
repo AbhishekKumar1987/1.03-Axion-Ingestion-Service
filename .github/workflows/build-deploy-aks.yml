@@ -1,0 +1,106 @@
+name: Build and Deploy Axion Ingestion Service to AKS
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '1.04-Axion-Ingestion-Service/**'
+      - '1.04-Axion-Ingestion-Service/.github/workflows/build-deploy-aks.yml'
+  workflow_dispatch:
+
+env:
+  ACR_NAME: acrmicrodev1987
+  ACR_REGISTRY: acrmicrodev1987.azurecr.io
+  IMAGE_NAME: axion-ingestion
+  RESOURCE_GROUP: rg-micro-dev
+  AKS_CLUSTER: aks-micro-dev
+  DEPLOYMENT_NAME: axion-ingestion-deployment
+  MANIFEST_PATH: 1.04-Axion-Ingestion-Service/Manifest
+
+jobs:
+  build-and-push:
+    if: github.event_name == 'workflow_dispatch'
+    name: Build Docker Image and Push to ACR
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Set up Azure CLI
+        uses: azure/setup-az-cli-action@v1
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Get ACR Login Credentials
+        run: |
+          az acr login --name ${{ env.ACR_NAME }}
+
+      - name: Generate Image Tag
+        id: image
+        run: |
+          IMAGE_TAG="${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "short_sha=${{ github.sha }}" | cut -c1-7 >> $GITHUB_OUTPUT
+
+      - name: Build Docker Image
+        run: |
+          docker build -t ${{ steps.image.outputs.image_tag }} -f 1.04-Axion-Ingestion-Service/Dockerfile 1.04-Axion-Ingestion-Service/
+
+      - name: Push to ACR
+        run: |
+          docker push ${{ steps.image.outputs.image_tag }}
+
+      - name: Output Image Tag
+        run: |
+          echo "Image successfully pushed: ${{ steps.image.outputs.image_tag }}"
+
+  deploy-to-aks:
+    if: github.event_name == 'workflow_dispatch'
+    name: Deploy to AKS
+    needs: build-and-push
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Set up Azure CLI
+        uses: azure/setup-az-cli-action@v1
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Get AKS Credentials
+        run: |
+          az aks get-credentials \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --name ${{ env.AKS_CLUSTER }} \
+            --overwrite-existing
+
+      - name: Update Deployment Image
+        run: |
+          IMAGE_TAG="${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          sed -i "s|image: .*|image: $IMAGE_TAG|g" ${{ env.MANIFEST_PATH }}/Deployment.yml
+          echo "Updated Deployment.yml with image: $IMAGE_TAG"
+          cat ${{ env.MANIFEST_PATH }}/Deployment.yml
+
+      - name: Deploy Service
+        run: |
+          kubectl apply -f ${{ env.MANIFEST_PATH }}/Service.yml
+
+      - name: Deploy Deployment
+        run: |
+          kubectl apply -f ${{ env.MANIFEST_PATH }}/Deployment.yml
+
+      - name: Verify Deployment
+        run: |
+          kubectl rollout status deployment/${{ env.DEPLOYMENT_NAME }} -n default --timeout=5m
+          kubectl get pods -l app=${{ env.DEPLOYMENT_NAME }}
+          kubectl get svc axion-ingestion-service
